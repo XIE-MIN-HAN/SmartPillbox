@@ -1,1 +1,11 @@
+# ESP32 智慧服藥提醒系統
 
+## 雲端監控平台
+
+本專題使用 Blynk Cloud 實現遠端監控。
+
+### 電腦版監控介面
+
+[點擊進入 Blynk 雲端監控平台]https://blynk.cloud/dashboard/1213566/global/devices/529086/organization/1213566/devices/4369970/dashboard
+
+注意：需要登入已獲授權的 Blynk 帳號。
