@@ -1,0 +1,1213 @@
+// =====================================================
+//             ESP32 智慧藥盒系統
+// =====================================================
+
+// =====================================================
+// 【第一區】Blynk 雲端設定（必填）
+// =====================================================
+
+#define BLYNK_TEMPLATE_ID   "YOUR_TEMPLATE_ID"
+#define BLYNK_TEMPLATE_NAME "Smart Pillbox"
+#define BLYNK_AUTH_TOKEN    "YOUR_AUTH_TOKEN"
+
+#define BLYNK_PRINT Serial
+
+// =====================================================
+// 【第二區】Wi-Fi 網路設定（必填）
+// =====================================================
+
+char ssid[] = "YOUR_WIFI_NAME";
+char pass[] = "YOUR_WIFI_PASSWORD";
+
+// =====================================================
+// 【第三區】每日服藥時間（可修改）
+// =====================================================
+
+// 每天提醒兩次
+#define NUM_ALARMS 2
+
+// 第一組：08:30
+// 第二組：18:00
+
+const int alarmHour[NUM_ALARMS] = {
+  8, 18
+};
+
+const int alarmMinute[NUM_ALARMS] = {
+  30, 0
+};
+
+// 修改服藥時間後，自動重設舊提醒紀錄
+const bool AUTO_RESET_ON_SCHEDULE_CHANGE = true;
+
+// =====================================================
+// 【第四區】提醒時間設定
+// =====================================================
+
+// LED 與蜂鳴器每 500 毫秒切換
+const unsigned long BLINK_MS = 500UL;
+
+// 五分鐘未確認，判定逾時
+const unsigned long OVERDUE_MS = 300000UL;
+
+// 測試時可改成 30000UL（30 秒）
+
+// =====================================================
+// 【第五區】ESP32 硬體腳位
+// =====================================================
+
+#define LED1 25
+#define LED2 26
+#define BUZZER 27
+#define BUTTON 14
+
+#define SDA_PIN 21
+#define SCL_PIN 22
+
+// =====================================================
+// 【第六區】OLED 設定
+// =====================================================
+
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_ADDRESS 0x3C
+
+// =====================================================
+// 【第七區】NTP 台灣時間設定
+// =====================================================
+
+// 台灣 UTC+8
+const long GMT_OFFSET = 8 * 3600;
+
+// 台灣沒有日光節約時間
+const int DAYLIGHT_OFFSET = 0;
+
+// 網路校時伺服器
+const char* ntp1 = "pool.ntp.org";
+const char* ntp2 = "time.google.com";
+
+// 每小時重新校時
+const unsigned long NTP_SYNC_MS = 3600000UL;
+
+// 校時失敗，每分鐘重新嘗試
+const unsigned long NTP_RETRY_MS = 60000UL;
+
+// =====================================================
+// 【第八區】網路重新連線設定
+// =====================================================
+
+const unsigned long WIFI_RETRY_MS = 15000UL;
+const unsigned long BLYNK_RETRY_MS = 10000UL;
+
+// =====================================================
+// 【第九區】按鈕防彈跳
+// =====================================================
+
+const unsigned long DEBOUNCE_MS = 50UL;
+
+// =====================================================
+// 【第十區】Blynk 虛擬腳位
+// =====================================================
+
+// V0：提醒狀態（Integer）
+// V1：目前時間（String）
+// V2：下一次服藥時間（String）
+// V3：確認狀態（String）
+// V4：提醒時間（String）
+// V5：確認時間（String）
+
+#define VPIN_REMINDER_STATUS V0
+#define VPIN_CURRENT_TIME    V1
+#define VPIN_NEXT_ALARM      V2
+#define VPIN_CONFIRM_STATUS  V3
+#define VPIN_REMINDER_TIME   V4
+#define VPIN_CONFIRM_TIME    V5
+
+// =====================================================
+// 【第十一區】Blynk 事件代碼
+// =====================================================
+
+#define EVENT_REMINDER  "medication_reminder"
+#define EVENT_CONFIRMED "medication_confirmed"
+#define EVENT_OVERDUE   "medication_overdue"
+
+// =====================================================
+//          使用者設定結束
+// =====================================================
+
+
+// =====================================================
+// 【系統一】載入函式庫
+// =====================================================
+
+#include <WiFi.h>
+#include <WiFiClient.h>
+#include <BlynkSimpleEsp32.h>
+#include <Wire.h>
+#include <RTClib.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <time.h>
+#include <Preferences.h>
+
+// =====================================================
+// 【系統二】建立系統物件
+// =====================================================
+
+Adafruit_SSD1306 display(
+  SCREEN_WIDTH,
+  SCREEN_HEIGHT,
+  &Wire,
+  -1
+);
+
+RTC_DS3231 rtc;
+BlynkTimer timer;
+Preferences prefs;
+
+// =====================================================
+// 【系統三】系統狀態
+// =====================================================
+
+bool oledOK = false;
+bool rtcOK = false;
+bool rtcValid = false;
+bool ntpReady = false;
+
+unsigned long lastNtpTry = 0;
+unsigned long lastWifiTry = 0;
+unsigned long lastBlynkTry = 0;
+
+// 提醒狀態
+enum ReminderState {
+  IDLE = 0,
+  REMINDING = 1,
+  OVERDUE = 2
+};
+
+ReminderState reminderState = IDLE;
+
+int activeAlarm = -1;
+
+// 儲存每日提醒與確認日期
+uint32_t triggeredDate[NUM_ALARMS] = {0};
+uint32_t confirmedDate[NUM_ALARMS] = {0};
+
+// 提醒時間控制
+unsigned long reminderStartMs = 0;
+unsigned long lastBlinkMs = 0;
+
+bool blinkState = false;
+
+// Blynk 事件通知旗標
+bool reminderEventPending = false;
+bool confirmedEventPending = false;
+bool overdueEventPending = false;
+
+// 按鈕狀態
+bool rawButton = HIGH;
+bool stableButton = HIGH;
+bool buttonArmed = false;
+
+unsigned long buttonChangeMs = 0;
+
+// 最近一次提醒與確認時間
+String lastReminderTime = "--";
+String lastConfirmTime = "--";
+
+// =====================================================
+// 【系統四】時間格式化
+// =====================================================
+
+String twoDigits(int number) {
+
+  if (number < 10) {
+    return "0" + String(number);
+  }
+
+  return String(number);
+}
+
+String formatDateTime(const DateTime& dt) {
+
+  return String(dt.year()) + "/" +
+         twoDigits(dt.month()) + "/" +
+         twoDigits(dt.day()) + " " +
+         twoDigits(dt.hour()) + ":" +
+         twoDigits(dt.minute()) + ":" +
+         twoDigits(dt.second());
+}
+
+String formatDate(const DateTime& dt) {
+
+  return String(dt.year()) + "/" +
+         twoDigits(dt.month()) + "/" +
+         twoDigits(dt.day());
+}
+
+String formatClock(const DateTime& dt) {
+
+  return twoDigits(dt.hour()) + ":" +
+         twoDigits(dt.minute()) + ":" +
+         twoDigits(dt.second());
+}
+
+uint32_t dateKey(const DateTime& dt) {
+
+  return dt.year() * 10000UL +
+         dt.month() * 100UL +
+         dt.day();
+}
+
+bool validDate(const DateTime& dt) {
+
+  return dt.year() >= 2024 &&
+         dt.year() <= 2099;
+}
+
+// =====================================================
+// 【系統五】取得目前時間
+// =====================================================
+
+bool getNow(DateTime& result) {
+
+  // 優先使用 DS3231
+  if (rtcOK && rtcValid) {
+
+    result = rtc.now();
+    return true;
+  }
+
+  // RTC 不可用時使用網路時間
+  if (ntpReady) {
+
+    struct tm timeinfo;
+
+    if (getLocalTime(&timeinfo, 0)) {
+
+      result = DateTime(
+        timeinfo.tm_year + 1900,
+        timeinfo.tm_mon + 1,
+        timeinfo.tm_mday,
+        timeinfo.tm_hour,
+        timeinfo.tm_min,
+        timeinfo.tm_sec
+      );
+
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// =====================================================
+// 【系統六】NTP 網路校時
+// =====================================================
+
+void syncNTP() {
+
+  if (WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+
+  Serial.println("[NTP] 開始網路校時");
+
+  configTime(
+    GMT_OFFSET,
+    DAYLIGHT_OFFSET,
+    ntp1,
+    ntp2
+  );
+
+  struct tm timeinfo;
+
+  if (!getLocalTime(&timeinfo, 3000)) {
+
+    Serial.println("[NTP] 校時失敗");
+    return;
+  }
+
+  DateTime networkTime(
+    timeinfo.tm_year + 1900,
+    timeinfo.tm_mon + 1,
+    timeinfo.tm_mday,
+    timeinfo.tm_hour,
+    timeinfo.tm_min,
+    timeinfo.tm_sec
+  );
+
+  if (!validDate(networkTime)) {
+    return;
+  }
+
+  // 網路時間同步到 DS3231
+  if (rtcOK) {
+
+    rtc.adjust(networkTime);
+    rtcValid = true;
+  }
+
+  ntpReady = true;
+
+  Serial.print("[NTP] 校時成功：");
+  Serial.println(formatDateTime(networkTime));
+
+  // 校時成功後立即重新整理顯示
+  updateOLED();
+  updateBlynk();
+}
+
+// =====================================================
+// 【系統七】自動檢查 NTP
+// =====================================================
+
+void checkNTP() {
+
+  if (WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+
+  unsigned long interval =
+    ntpReady ? NTP_SYNC_MS : NTP_RETRY_MS;
+
+  if (lastNtpTry == 0 ||
+      millis() - lastNtpTry >= interval) {
+
+    lastNtpTry = millis();
+
+    syncNTP();
+  }
+}
+
+// =====================================================
+// 【系統八】儲存提醒紀錄
+// =====================================================
+
+void saveAlarmData(int index) {
+
+  String triggerKey = "t" + String(index);
+  String confirmKey = "c" + String(index);
+
+  prefs.putUInt(
+    triggerKey.c_str(),
+    triggeredDate[index]
+  );
+
+  prefs.putUInt(
+    confirmKey.c_str(),
+    confirmedDate[index]
+  );
+}
+
+void loadAlarmData() {
+
+  prefs.begin("pillbox", false);
+
+  for (int i = 0; i < NUM_ALARMS; i++) {
+
+    String triggerKey = "t" + String(i);
+    String confirmKey = "c" + String(i);
+
+    triggeredDate[i] =
+      prefs.getUInt(triggerKey.c_str(), 0);
+
+    confirmedDate[i] =
+      prefs.getUInt(confirmKey.c_str(), 0);
+  }
+
+  lastReminderTime =
+    prefs.getString("lastRem", "--");
+
+  lastConfirmTime =
+    prefs.getString("lastConf", "--");
+}
+
+// =====================================================
+// 【系統九】檢查服藥時間是否變更
+// =====================================================
+
+void checkScheduleChanges() {
+
+  // 建立目前服藥時間設定字串
+  String currentSchedule = "";
+
+  for (int i = 0; i < NUM_ALARMS; i++) {
+
+    currentSchedule += String(alarmHour[i]);
+    currentSchedule += ":";
+    currentSchedule += String(alarmMinute[i]);
+    currentSchedule += ";";
+  }
+
+  // 讀取上次儲存的服藥時間
+  String savedSchedule =
+    prefs.getString("schedule", "");
+
+  if (currentSchedule != savedSchedule) {
+
+    Serial.println("======================");
+    Serial.println("[設定] 偵測到服藥時間變更");
+
+    Serial.println(
+      "[設定] 舊時間：" + savedSchedule
+    );
+
+    Serial.println(
+      "[設定] 新時間：" + currentSchedule
+    );
+
+    if (AUTO_RESET_ON_SCHEDULE_CHANGE) {
+
+      // 清除舊提醒日期
+      for (int i = 0; i < NUM_ALARMS; i++) {
+
+        triggeredDate[i] = 0;
+        confirmedDate[i] = 0;
+
+        saveAlarmData(i);
+      }
+
+      // 清除舊提醒與確認時間
+      lastReminderTime = "--";
+      lastConfirmTime = "--";
+
+      prefs.putString("lastRem", "--");
+      prefs.putString("lastConf", "--");
+
+      Serial.println("[設定] 已清除舊提醒紀錄");
+    }
+
+    // 儲存新的服藥時間
+    prefs.putString(
+      "schedule",
+      currentSchedule
+    );
+
+    Serial.println("[設定] 服藥時間更新完成");
+
+  } else {
+
+    Serial.println("[設定] 服藥時間沒有變更");
+  }
+}
+
+// =====================================================
+// 【系統十】確認狀態
+// =====================================================
+
+String getConfirmStatus() {
+
+  if (reminderState == REMINDING) {
+    return "提醒中，尚未確認";
+  }
+
+  if (reminderState == OVERDUE) {
+    return "逾時未確認";
+  }
+
+  DateTime now;
+
+  if (!getNow(now)) {
+    return "等待校時";
+  }
+
+  uint32_t today = dateKey(now);
+
+  for (int i = 0; i < NUM_ALARMS; i++) {
+
+    if (confirmedDate[i] == today) {
+      return "今日已有服藥確認";
+    }
+  }
+
+  return "尚未確認";
+}
+
+// =====================================================
+// 【系統十一】計算下一次服藥時間
+// =====================================================
+
+String getNextAlarm() {
+
+  DateTime now;
+
+  if (!getNow(now)) {
+    return "等待校時";
+  }
+
+  // 提醒中時顯示目前待確認時間
+  if (reminderState != IDLE &&
+      activeAlarm >= 0) {
+
+    return lastReminderTime + " 待確認";
+  }
+
+  uint32_t today = dateKey(now);
+
+  long currentSeconds =
+    now.hour() * 3600L +
+    now.minute() * 60L +
+    now.second();
+
+  long bestDifference = 999999L;
+  int bestAlarm = -1;
+
+  for (int i = 0; i < NUM_ALARMS; i++) {
+
+    long alarmSeconds =
+      alarmHour[i] * 3600L +
+      alarmMinute[i] * 60L;
+
+    long difference =
+      alarmSeconds - currentSeconds;
+
+    // 時間已過或今天已觸發，改成明天
+    if (difference < 0 ||
+        triggeredDate[i] == today) {
+
+      difference += 86400L;
+    }
+
+    if (difference < bestDifference) {
+
+      bestDifference = difference;
+      bestAlarm = i;
+    }
+  }
+
+  if (bestAlarm < 0) {
+    return "--";
+  }
+
+  DateTime target =
+    now + TimeSpan(bestDifference);
+
+  return formatDate(target) + " " +
+         twoDigits(alarmHour[bestAlarm]) + ":" +
+         twoDigits(alarmMinute[bestAlarm]);
+}
+
+// =====================================================
+// 【系統十二】更新 Blynk 手機資料
+// =====================================================
+
+void updateBlynk() {
+
+  if (!Blynk.connected()) {
+    return;
+  }
+
+  DateTime now;
+
+  // V0：提醒狀態
+  Blynk.virtualWrite(
+    VPIN_REMINDER_STATUS,
+    (int)reminderState
+  );
+
+  if (getNow(now)) {
+
+    // V1：目前時間
+    Blynk.virtualWrite(
+      VPIN_CURRENT_TIME,
+      formatDateTime(now)
+    );
+
+    // V2：下一次服藥時間
+    Blynk.virtualWrite(
+      VPIN_NEXT_ALARM,
+      getNextAlarm()
+    );
+
+    // V3：確認狀態
+    Blynk.virtualWrite(
+      VPIN_CONFIRM_STATUS,
+      getConfirmStatus()
+    );
+
+  } else {
+
+    Blynk.virtualWrite(
+      VPIN_CURRENT_TIME,
+      "等待校時"
+    );
+
+    Blynk.virtualWrite(
+      VPIN_NEXT_ALARM,
+      "等待校時"
+    );
+
+    Blynk.virtualWrite(
+      VPIN_CONFIRM_STATUS,
+      "等待校時"
+    );
+  }
+
+  // V4：最近提醒時間
+  Blynk.virtualWrite(
+    VPIN_REMINDER_TIME,
+    lastReminderTime
+  );
+
+  // V5：最近確認時間
+  Blynk.virtualWrite(
+    VPIN_CONFIRM_TIME,
+    lastConfirmTime
+  );
+}
+
+// =====================================================
+// 【系統十三】發送 Blynk 通知
+// =====================================================
+
+void sendPendingEvents() {
+
+  if (!Blynk.connected()) {
+    return;
+  }
+
+  // 服藥提醒通知
+  if (reminderEventPending) {
+
+    Blynk.logEvent(
+      EVENT_REMINDER,
+      "已到服藥時間，請按時服藥"
+    );
+
+    reminderEventPending = false;
+
+    Serial.println("[通知] 已發送服藥提醒事件");
+  }
+
+  // 服藥確認通知
+  if (confirmedEventPending) {
+
+    Blynk.logEvent(
+      EVENT_CONFIRMED,
+      "使用者已確認服藥"
+    );
+
+    confirmedEventPending = false;
+
+    Serial.println("[通知] 已發送服藥確認事件");
+  }
+
+  // 服藥逾時通知
+  if (overdueEventPending) {
+
+    Blynk.logEvent(
+      EVENT_OVERDUE,
+      "超過5分鐘未確認服藥"
+    );
+
+    overdueEventPending = false;
+
+    Serial.println("[通知] 已發送服藥逾時事件");
+  }
+}
+
+// =====================================================
+// 【系統十四】停止聲光提醒
+// =====================================================
+
+void stopOutputs() {
+
+  digitalWrite(LED1, LOW);
+  digitalWrite(LED2, LOW);
+  digitalWrite(BUZZER, LOW);
+
+  blinkState = false;
+}
+
+// =====================================================
+// 【系統十五】持續聲光提醒
+// =====================================================
+
+void handleAlert() {
+
+  if (reminderState == IDLE) {
+    return;
+  }
+
+  if (millis() - lastBlinkMs >= BLINK_MS) {
+
+    lastBlinkMs = millis();
+
+    blinkState = !blinkState;
+
+    // LED1 與 LED2 交替閃爍
+    digitalWrite(
+      LED1,
+      blinkState ? HIGH : LOW
+    );
+
+    digitalWrite(
+      LED2,
+      blinkState ? LOW : HIGH
+    );
+
+    // 蜂鳴器間歇響起
+    digitalWrite(
+      BUZZER,
+      blinkState ? HIGH : LOW
+    );
+  }
+}
+
+// =====================================================
+// 【系統十六】啟動服藥提醒
+// =====================================================
+
+void startReminder(
+  int index,
+  const DateTime& now
+) {
+
+  if (reminderState != IDLE) {
+    return;
+  }
+
+  activeAlarm = index;
+  reminderState = REMINDING;
+
+  reminderStartMs = millis();
+  lastBlinkMs = millis();
+
+  // 避免按鈕原本被按住而誤確認
+  buttonArmed = (stableButton == HIGH);
+
+  lastReminderTime =
+    formatDateTime(now);
+
+  prefs.putString(
+    "lastRem",
+    lastReminderTime
+  );
+
+  // 設定待發送提醒通知
+  reminderEventPending = true;
+  overdueEventPending = false;
+
+  blinkState = true;
+
+  digitalWrite(LED1, HIGH);
+  digitalWrite(LED2, LOW);
+  digitalWrite(BUZZER, HIGH);
+
+  Serial.println(
+    "[提醒] 開始服藥提醒：" + lastReminderTime
+  );
+
+  updateBlynk();
+}
+
+// =====================================================
+// 【系統十七】確認服藥
+// =====================================================
+
+void confirmMedication() {
+
+  if (reminderState == IDLE) {
+    return;
+  }
+
+  DateTime now;
+
+  if (!getNow(now)) {
+    return;
+  }
+
+  lastConfirmTime =
+    formatDateTime(now);
+
+  prefs.putString(
+    "lastConf",
+    lastConfirmTime
+  );
+
+  if (activeAlarm >= 0) {
+
+    confirmedDate[activeAlarm] =
+      dateKey(now);
+
+    saveAlarmData(activeAlarm);
+  }
+
+  reminderState = IDLE;
+  activeAlarm = -1;
+
+  // 停止未送出的提醒與逾時事件
+  reminderEventPending = false;
+  overdueEventPending = false;
+
+  // 設定待發送確認通知
+  confirmedEventPending = true;
+
+  stopOutputs();
+
+  Serial.println(
+    "[確認] 已確認服藥：" + lastConfirmTime
+  );
+
+  updateBlynk();
+}
+
+// =====================================================
+// 【系統十八】確認按鈕
+// =====================================================
+
+void handleButton() {
+
+  bool reading =
+    digitalRead(BUTTON);
+
+  if (reading != rawButton) {
+
+    rawButton = reading;
+    buttonChangeMs = millis();
+  }
+
+  // 按鈕防彈跳
+  if (millis() - buttonChangeMs <
+      DEBOUNCE_MS) {
+
+    return;
+  }
+
+  if (reading != stableButton) {
+
+    stableButton = reading;
+
+    if (stableButton == HIGH) {
+
+      // 按鈕放開，允許下一次確認
+      buttonArmed = true;
+
+    } else {
+
+      // 提醒中才允許確認
+      if (reminderState != IDLE &&
+          buttonArmed) {
+
+        buttonArmed = false;
+
+        confirmMedication();
+      }
+    }
+  }
+}
+
+// =====================================================
+// 【系統十九】檢查服藥時間
+// =====================================================
+
+void checkSchedule() {
+
+  DateTime now;
+
+  if (!getNow(now)) {
+    return;
+  }
+
+  uint32_t today = dateKey(now);
+
+  for (int i = 0; i < NUM_ALARMS; i++) {
+
+    bool timeMatched =
+      now.hour() == alarmHour[i] &&
+      now.minute() == alarmMinute[i];
+
+    bool notTriggeredToday =
+      triggeredDate[i] != today;
+
+    if (timeMatched &&
+        notTriggeredToday &&
+        reminderState == IDLE) {
+
+      triggeredDate[i] = today;
+
+      saveAlarmData(i);
+
+      startReminder(i, now);
+    }
+  }
+
+  // 超過五分鐘未確認
+  if (reminderState == REMINDING &&
+      millis() - reminderStartMs >= OVERDUE_MS) {
+
+    reminderState = OVERDUE;
+
+    overdueEventPending = true;
+
+    Serial.println("[提醒] 已逾時未確認");
+
+    // 逾時後仍持續聲光提醒
+    updateBlynk();
+  }
+}
+
+// =====================================================
+// 【系統二十】OLED 顯示
+// =====================================================
+
+void updateOLED() {
+
+  if (!oledOK) {
+    return;
+  }
+
+  display.clearDisplay();
+  display.setTextColor(WHITE);
+  display.setTextSize(1);
+
+  DateTime now;
+
+  if (!getNow(now)) {
+
+    display.setCursor(0, 0);
+    display.println("Smart Pillbox");
+    display.println("Waiting for NTP...");
+
+    display.display();
+    return;
+  }
+
+  // 顯示日期
+  display.setCursor(0, 0);
+  display.println(formatDate(now));
+
+  // 顯示時間
+  display.setTextSize(2);
+  display.setCursor(0, 12);
+  display.println(formatClock(now));
+
+  display.setTextSize(1);
+
+  display.drawLine(
+    0, 34,
+    127, 34,
+    WHITE
+  );
+
+  // 顯示提醒狀態
+  display.setCursor(0, 38);
+
+  if (reminderState == REMINDING) {
+
+    display.println("TAKE MEDICINE!");
+
+  } else if (reminderState == OVERDUE) {
+
+    display.println("OVERDUE!");
+
+  } else {
+
+    display.println("Monitoring...");
+  }
+
+  // 顯示網路與 RTC 狀態
+  display.setCursor(0, 52);
+
+  display.print("WiFi:");
+
+  display.print(
+    WiFi.status() == WL_CONNECTED
+    ? "OK" : "OFF"
+  );
+
+  display.print(" RTC:");
+
+  display.print(
+    rtcValid ? "OK" : "NO"
+  );
+
+  display.display();
+}
+
+// =====================================================
+// 【系統二十一】Blynk 重新連線
+// =====================================================
+
+BLYNK_CONNECTED() {
+
+  Serial.println("======================");
+  Serial.println("[Blynk] 雲端連線成功");
+  Serial.println("[Blynk] 更新手機 V0～V5");
+
+  // 每次重新連線都更新手機資料
+  updateBlynk();
+
+  Serial.println("[Blynk] 資料同步完成");
+}
+
+// =====================================================
+// 【系統二十二】網路連線管理
+// =====================================================
+
+void manageConnection() {
+
+  unsigned long nowMs = millis();
+
+  // Wi-Fi 斷線時重新連線
+  if (WiFi.status() != WL_CONNECTED) {
+
+    if (lastWifiTry == 0 ||
+        nowMs - lastWifiTry >= WIFI_RETRY_MS) {
+
+      lastWifiTry = nowMs;
+
+      WiFi.begin(ssid, pass);
+    }
+
+    return;
+  }
+
+  // Wi-Fi 已連線但 Blynk 未連線
+  if (!Blynk.connected()) {
+
+    if (lastBlynkTry == 0 ||
+        nowMs - lastBlynkTry >= BLYNK_RETRY_MS) {
+
+      lastBlynkTry = nowMs;
+
+      Blynk.connect(1000);
+    }
+  }
+}
+
+// =====================================================
+// 【系統二十三】系統初始化
+// =====================================================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  // 初始化 LED 與蜂鳴器
+  pinMode(LED1, OUTPUT);
+  pinMode(LED2, OUTPUT);
+  pinMode(BUZZER, OUTPUT);
+
+  // 確認按鈕使用內部上拉
+  pinMode(BUTTON, INPUT_PULLUP);
+
+  stopOutputs();
+
+  rawButton = digitalRead(BUTTON);
+  stableButton = rawButton;
+  buttonArmed = (stableButton == HIGH);
+
+  // 初始化 I2C
+  Wire.begin(SDA_PIN, SCL_PIN);
+
+  // 初始化 OLED
+  oledOK = display.begin(
+    SSD1306_SWITCHCAPVCC,
+    OLED_ADDRESS
+  );
+
+  // 初始化 DS3231
+  rtcOK = rtc.begin();
+
+  if (rtcOK && !rtc.lostPower()) {
+
+    DateTime now = rtc.now();
+
+    rtcValid = validDate(now);
+  }
+
+  // 讀取已儲存的提醒紀錄
+  loadAlarmData();
+
+  // 檢查服藥時間是否修改
+  checkScheduleChanges();
+
+  // 啟動 Wi-Fi
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, pass);
+
+  lastWifiTry = millis();
+
+  // 初始化 Blynk
+  Blynk.config(BLYNK_AUTH_TOKEN);
+
+  // 每秒檢查服藥時間
+  timer.setInterval(
+    1000L,
+    checkSchedule
+  );
+
+  // 每秒更新 OLED
+  timer.setInterval(
+    1000L,
+    updateOLED
+  );
+
+  // 每兩秒更新手機資料
+  timer.setInterval(
+    2000L,
+    updateBlynk
+  );
+
+  // 每秒檢查通知
+  timer.setInterval(
+    1000L,
+    sendPendingEvents
+  );
+
+  // 每五秒管理網路
+  timer.setInterval(
+    5000L,
+    manageConnection
+  );
+
+  // 每十秒檢查 NTP
+  timer.setInterval(
+    10000L,
+    checkNTP
+  );
+
+  // 開機立即更新 OLED
+  updateOLED();
+
+  // 開機立即檢查提醒
+  checkSchedule();
+
+  // 開機嘗試 NTP 校時
+  checkNTP();
+
+  // 開機嘗試連接 Blynk
+  manageConnection();
+
+  // 若 Blynk 已連線，立即更新手機
+  if (Blynk.connected()) {
+    updateBlynk();
+  }
+
+  Serial.println("======================");
+  Serial.println("智慧藥盒系統初始化完成");
+  Serial.println("======================");
+}
+
+// =====================================================
+// 【系統二十四】主程式
+// =====================================================
+
+void loop() {
+
+  // 維持 Blynk 連線
+  if (Blynk.connected()) {
+    Blynk.run();
+  }
+
+  // 執行定時任務
+  timer.run();
+
+  // 偵測確認按鈕
+  handleButton();
+
+  // 持續執行 LED 與蜂鳴器提醒
+  handleAlert();
+}
